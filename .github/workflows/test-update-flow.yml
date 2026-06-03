@@ -1,6 +1,10 @@
 name: Test Incremental Update Flow
 
 on:
+  push:
+    branches:
+      - test/incremental-update-flow
+      - main
   workflow_dispatch:
     inputs:
       version:
