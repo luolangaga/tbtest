@@ -100,9 +100,8 @@ jobs:
           $marker = Join-Path candidate 'UpdateFlowMarker.txt'
           Set-Content -LiteralPath $marker -Value "incremental test ${{ steps.vars.outputs.version }}" -Encoding UTF8
 
-          $metadata = Join-Path candidate 'Metadata\update-flow-test.json'
-          New-Item -ItemType Directory -Path ([System.IO.Path]::GetDirectoryName($metadata)) -Force | Out-Null
-          Set-Content -LiteralPath $metadata -Value '{"test":"modified"}' -Encoding UTF8
+          $metadata = Join-Path candidate 'Metadata\tools.json'
+          Add-Content -LiteralPath $metadata -Value "`n" -Encoding UTF8
 
           $stale = Join-Path baseline 'StaleFileForUpdateTest.txt'
           Set-Content -LiteralPath $stale -Value 'this file should be deleted by manifest' -Encoding UTF8
