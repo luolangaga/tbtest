@@ -1,0 +1,168 @@
+name: Test Incremental Update Flow
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Test update version'
+        required: false
+        type: string
+        default: '9.9.9-test'
+      arch:
+        description: 'Architecture to test'
+        required: false
+        type: choice
+        options:
+          - x64
+          - x86
+          - arm64
+        default: x64
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  incremental-flow:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve RID
+        id: rid
+        shell: pwsh
+        run: |
+          $rid = switch ('${{ inputs.arch }}') {
+            'x86' { 'win-x86' }
+            'arm64' { 'win-arm64' }
+            default { 'win-x64' }
+          }
+          "value=$rid" >> $env:GITHUB_OUTPUT
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish baseline
+        shell: pwsh
+        run: |
+          dotnet publish TubaWinUi3.csproj `
+            -c Release `
+            -r ${{ steps.rid.outputs.value }} `
+            --self-contained true `
+            -p:Platform=${{ inputs.arch }} `
+            -p:PublishTrimmed=false `
+            -p:PublishReadyToRun=false `
+            -p:WindowsAppSDKSelfContained=true `
+            -p:WindowsPackageType=None `
+            -o baseline
+
+      - name: Restore baseline PRI
+        shell: pwsh
+        run: |
+          $priFile = "bin\${{ inputs.arch }}\Release\net10.0-windows10.0.26100.0\${{ steps.rid.outputs.value }}\TubaWinUi3.pri"
+          if (Test-Path -LiteralPath $priFile) {
+            Copy-Item -LiteralPath $priFile -Destination baseline -Force
+          }
+
+      - name: Create simulated next version
+        shell: pwsh
+        run: |
+          Copy-Item -LiteralPath baseline -Destination candidate -Recurse -Force
+
+          $marker = Join-Path candidate 'UpdateFlowMarker.txt'
+          Set-Content -LiteralPath $marker -Value "incremental test ${{ inputs.version }}" -Encoding UTF8
+
+          $metadata = Join-Path candidate 'Metadata\update-flow-test.json'
+          New-Item -ItemType Directory -Path (Split-Path -LiteralPath $metadata -Parent) -Force | Out-Null
+          Set-Content -LiteralPath $metadata -Value '{"test":"modified"}' -Encoding UTF8
+
+          $stale = Join-Path baseline 'StaleFileForUpdateTest.txt'
+          Set-Content -LiteralPath $stale -Value 'this file should be deleted by manifest' -Encoding UTF8
+
+      - name: Generate manifest and payload
+        shell: pwsh
+        run: |
+          .\scripts\New-UpdateManifest.ps1 `
+            -PublishDir candidate `
+            -Version "${{ inputs.version }}" `
+            -Architecture "${{ inputs.arch }}" `
+            -OutputPath "UpdateManifest_${{ inputs.version }}_${{ inputs.arch }}.json" `
+            -PayloadDir update_payload
+
+      - name: Add deletion entry to manifest
+        shell: pwsh
+        run: |
+          $manifestPath = "UpdateManifest_${{ inputs.version }}_${{ inputs.arch }}.json"
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          $manifest.delete = @('StaleFileForUpdateTest.txt')
+          $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+
+      - name: Validate manifest schema and payload mapping
+        shell: pwsh
+        run: |
+          $manifestPath = "UpdateManifest_${{ inputs.version }}_${{ inputs.arch }}.json"
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+
+          if ($manifest.version -ne '${{ inputs.version }}') { throw 'version mismatch' }
+          if ($manifest.architecture -ne '${{ inputs.arch }}') { throw 'architecture mismatch' }
+          if (-not $manifest.files -or $manifest.files.Count -lt 10) { throw 'manifest has too few files' }
+          if (-not ($manifest.delete -contains 'StaleFileForUpdateTest.txt')) { throw 'delete entry missing' }
+
+          foreach ($file in $manifest.files) {
+            if (-not $file.path) { throw 'file path missing' }
+            if ($file.sha256.Length -ne 64) { throw "bad sha256 for $($file.path)" }
+            if (-not $file.assetName) { throw "asset name missing for $($file.path)" }
+
+            $payload = Join-Path update_payload $file.assetName
+            if (-not (Test-Path -LiteralPath $payload)) { throw "payload missing: $($file.assetName)" }
+            $hash = (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -ne $file.sha256) { throw "payload hash mismatch: $($file.path)" }
+          }
+
+      - name: Simulate client diff
+        shell: pwsh
+        run: |
+          $manifestPath = "UpdateManifest_${{ inputs.version }}_${{ inputs.arch }}.json"
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+
+          $added = 0
+          $modified = 0
+          $unchanged = 0
+          foreach ($file in $manifest.files) {
+            $local = Join-Path baseline ($file.path -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+            if (-not (Test-Path -LiteralPath $local)) {
+              $added++
+              continue
+            }
+
+            $hash = (Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -eq $file.sha256) { $unchanged++ } else { $modified++ }
+          }
+
+          $deleted = 0
+          foreach ($path in $manifest.delete) {
+            $target = Join-Path baseline ($path -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+            if (Test-Path -LiteralPath $target) { $deleted++ }
+          }
+
+          Write-Host "Added: $added"
+          Write-Host "Modified: $modified"
+          Write-Host "Unchanged: $unchanged"
+          Write-Host "Deleted: $deleted"
+
+          if ($added -lt 1) { throw 'expected at least one added file' }
+          if ($modified -lt 1) { throw 'expected at least one modified file' }
+          if ($deleted -lt 1) { throw 'expected at least one deleted file' }
+
+      - name: Upload test assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: incremental-flow-${{ inputs.arch }}
+          path: |
+            UpdateManifest_${{ inputs.version }}_${{ inputs.arch }}.json
+            update_payload/*

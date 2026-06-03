@@ -137,6 +137,24 @@ jobs:
               Remove-Item -Force -ErrorAction SilentlyContinue
           }
 
+      - name: Generate incremental update manifest and payload
+        shell: pwsh
+        run: |
+          $payloadDir = "update_payload_${{ matrix.arch }}"
+          $manifestPath = "UpdateManifest_${{ inputs.version }}_${{ matrix.arch }}.json"
+          if (Test-Path -LiteralPath $payloadDir) {
+            Remove-Item -LiteralPath $payloadDir -Recurse -Force
+          }
+
+          .\scripts\New-UpdateManifest.ps1 `
+            -PublishDir "publish_${{ matrix.arch }}" `
+            -Version "${{ inputs.version }}" `
+            -Architecture "${{ matrix.arch }}" `
+            -OutputPath $manifestPath `
+            -PayloadDir $payloadDir
+
+          Write-Host "Generated $manifestPath and per-file payload assets"
+
       - name: Build Inno Setup installer
         uses: Minionguyjpro/Inno-Setup-Action@v1.2.5
         with:
@@ -175,6 +193,14 @@ jobs:
         with:
           name: portable-${{ matrix.arch }}
           path: TubaWinUi3_Portable_${{ inputs.version }}_${{ matrix.arch }}.zip
+
+      - name: Upload incremental update assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: incremental-${{ matrix.arch }}
+          path: |
+            UpdateManifest_${{ inputs.version }}_${{ matrix.arch }}.json
+            update_payload_${{ matrix.arch }}/*
 
   generate-changelog:
     needs: build
@@ -257,44 +283,52 @@ jobs:
       - name: Collect release files
         run: |
           mkdir -p release_files
-          find artifacts -type f \( -name '*.exe' -o -name '*.zip' \) -exec cp {} release_files/ \;
+          find artifacts -type f \( -name '*.exe' -o -name '*.zip' -o -name '*.json' -o -name '*.bin' \) -exec cp {} release_files/ \;
 
       - name: Calculate file hashes
-        id: hashes
         run: |
           cd release_files
           echo "## SHA256 哈希值" > ../hash_table.md
           echo "" >> ../hash_table.md
           echo "| 文件 | SHA256 |" >> ../hash_table.md
           echo "|------|--------|" >> ../hash_table.md
-          for f in *.exe *.zip; do
+          for f in *.exe *.zip *.json *.bin; do
             [ -f "$f" ] || continue
             HASH=$(sha256sum "$f" | awk '{print $1}')
             echo "| \`$f\` | \`$HASH\` |" >> ../hash_table.md
           done
           cat ../hash_table.md
 
+      - name: Build release body
+        run: |
+          cat > release_body.md <<'EOF'
+          ## 图吧工具箱 WinUI3 v${{ inputs.version }}
+
+          ${{ needs.generate-changelog.outputs.changelog }}
+
+          ### 下载
+          | 文件 | 说明 |
+          |------|------|
+          | `TubaWinUi3_Setup_${{ inputs.version }}_x64.exe` | x64 安装包 |
+          | `TubaWinUi3_Setup_${{ inputs.version }}_x86.exe` | x86 安装包 |
+          | `TubaWinUi3_Setup_${{ inputs.version }}_arm64.exe` | ARM64 安装包 |
+          | `TubaWinUi3_Portable_${{ inputs.version }}_x64.zip` | x64 便携版 |
+          | `TubaWinUi3_Portable_${{ inputs.version }}_x86.zip` | x86 便携版 |
+          | `TubaWinUi3_Portable_${{ inputs.version }}_arm64.zip` | ARM64 便携版 |
+
+          ### 增量更新资产
+          客户端会优先读取 `UpdateManifest_${{ inputs.version }}_<arch>.json`，按 SHA256 对比本地文件，只下载 `TubaWinUi3_${{ inputs.version }}_<arch>_File_<sha256>.bin` 中实际变化的文件。自建 Hub 镜像返回 GitHub Release 资产时，客户端会把 `https://github.com` 自动改写为 `https://hub.tubawinui3.cn` 下载。
+
+          EOF
+          sed -i 's/^          //' release_body.md
+          cat hash_table.md >> release_body.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ inputs.version }}
-          name: 图吧工具箱WinUI3 v${{ inputs.version }}
+          name: 图吧工具箱 WinUI3 v${{ inputs.version }}
           draft: ${{ inputs.draft }}
           prerelease: ${{ inputs.prerelease }}
           files: release_files/*
-          body: |
-            ## 图吧工具箱WinUI3 v${{ inputs.version }}
-
-            ${{ needs.generate-changelog.outputs.changelog }}
-
-            ### 下载
-            | 文件 | 说明 |
-            |------|------|
-            | `TubaWinUi3_Setup_${{ inputs.version }}_x64.exe` | x64 安装包 |
-            | `TubaWinUi3_Setup_${{ inputs.version }}_x86.exe` | x86 安装包 |
-            | `TubaWinUi3_Setup_${{ inputs.version }}_arm64.exe` | ARM64 安装包 |
-            | `TubaWinUi3_Portable_${{ inputs.version }}_x64.zip` | x64 便携版 |
-            | `TubaWinUi3_Portable_${{ inputs.version }}_x86.zip` | x86 便携版 |
-            | `TubaWinUi3_Portable_${{ inputs.version }}_arm64.zip` | ARM64 便携版 |
-
-            $(cat hash_table.md)
+          body_path: release_body.md
