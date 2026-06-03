@@ -35,16 +35,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve RID
-        id: rid
+      - name: Resolve test inputs
+        id: vars
         shell: pwsh
         run: |
-          $rid = switch ('${{ inputs.arch }}') {
+          $arch = '${{ inputs.arch }}'
+          if ([string]::IsNullOrWhiteSpace($arch)) {
+            $arch = 'x64'
+          }
+
+          $version = '${{ inputs.version }}'
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            $version = '9.9.9-test'
+          }
+
+          $rid = switch ($arch) {
             'x86' { 'win-x86' }
             'arm64' { 'win-arm64' }
             default { 'win-x64' }
           }
-          "value=$rid" >> $env:GITHUB_OUTPUT
+
+          $platform = switch ($arch) {
+            'arm64' { 'ARM64' }
+            default { $arch }
+          }
+
+          "arch=$arch" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "rid=$rid" >> $env:GITHUB_OUTPUT
+          "platform=$platform" >> $env:GITHUB_OUTPUT
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
@@ -56,9 +75,9 @@ jobs:
         run: |
           dotnet publish TubaWinUi3.csproj `
             -c Release `
-            -r ${{ steps.rid.outputs.value }} `
+            -r ${{ steps.vars.outputs.rid }} `
             --self-contained true `
-            -p:Platform=${{ inputs.arch }} `
+            -p:Platform=${{ steps.vars.outputs.platform }} `
             -p:PublishTrimmed=false `
             -p:PublishReadyToRun=false `
             -p:WindowsAppSDKSelfContained=true `
@@ -68,7 +87,7 @@ jobs:
       - name: Restore baseline PRI
         shell: pwsh
         run: |
-          $priFile = "bin\${{ inputs.arch }}\Release\net10.0-windows10.0.26100.0\${{ steps.rid.outputs.value }}\TubaWinUi3.pri"
+          $priFile = "bin\${{ steps.vars.outputs.platform }}\Release\net10.0-windows10.0.26100.0\${{ steps.vars.outputs.rid }}\TubaWinUi3.pri"
           if (Test-Path -LiteralPath $priFile) {
             Copy-Item -LiteralPath $priFile -Destination baseline -Force
           }
@@ -79,7 +98,7 @@ jobs:
           Copy-Item -LiteralPath baseline -Destination candidate -Recurse -Force
 
           $marker = Join-Path candidate 'UpdateFlowMarker.txt'
-          Set-Content -LiteralPath $marker -Value "incremental test ${{ inputs.version }}" -Encoding UTF8
+          Set-Content -LiteralPath $marker -Value "incremental test ${{ steps.vars.outputs.version }}" -Encoding UTF8
 
           $metadata = Join-Path candidate 'Metadata\update-flow-test.json'
           New-Item -ItemType Directory -Path (Split-Path -LiteralPath $metadata -Parent) -Force | Out-Null
@@ -93,15 +112,15 @@ jobs:
         run: |
           .\scripts\New-UpdateManifest.ps1 `
             -PublishDir candidate `
-            -Version "${{ inputs.version }}" `
-            -Architecture "${{ inputs.arch }}" `
-            -OutputPath "UpdateManifest_${{ inputs.version }}_${{ inputs.arch }}.json" `
+            -Version "${{ steps.vars.outputs.version }}" `
+            -Architecture "${{ steps.vars.outputs.arch }}" `
+            -OutputPath "UpdateManifest_${{ steps.vars.outputs.version }}_${{ steps.vars.outputs.arch }}.json" `
             -PayloadDir update_payload
 
       - name: Add deletion entry to manifest
         shell: pwsh
         run: |
-          $manifestPath = "UpdateManifest_${{ inputs.version }}_${{ inputs.arch }}.json"
+          $manifestPath = "UpdateManifest_${{ steps.vars.outputs.version }}_${{ steps.vars.outputs.arch }}.json"
           $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
           $manifest.delete = @('StaleFileForUpdateTest.txt')
           $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
@@ -109,11 +128,11 @@ jobs:
       - name: Validate manifest schema and payload mapping
         shell: pwsh
         run: |
-          $manifestPath = "UpdateManifest_${{ inputs.version }}_${{ inputs.arch }}.json"
+          $manifestPath = "UpdateManifest_${{ steps.vars.outputs.version }}_${{ steps.vars.outputs.arch }}.json"
           $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
 
-          if ($manifest.version -ne '${{ inputs.version }}') { throw 'version mismatch' }
-          if ($manifest.architecture -ne '${{ inputs.arch }}') { throw 'architecture mismatch' }
+          if ($manifest.version -ne '${{ steps.vars.outputs.version }}') { throw 'version mismatch' }
+          if ($manifest.architecture -ne '${{ steps.vars.outputs.arch }}') { throw 'architecture mismatch' }
           if (-not $manifest.files -or $manifest.files.Count -lt 10) { throw 'manifest has too few files' }
           if (-not ($manifest.delete -contains 'StaleFileForUpdateTest.txt')) { throw 'delete entry missing' }
 
@@ -131,7 +150,7 @@ jobs:
       - name: Simulate client diff
         shell: pwsh
         run: |
-          $manifestPath = "UpdateManifest_${{ inputs.version }}_${{ inputs.arch }}.json"
+          $manifestPath = "UpdateManifest_${{ steps.vars.outputs.version }}_${{ steps.vars.outputs.arch }}.json"
           $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
 
           $added = 0
@@ -166,7 +185,7 @@ jobs:
       - name: Upload test assets
         uses: actions/upload-artifact@v4
         with:
-          name: incremental-flow-${{ inputs.arch }}
+          name: incremental-flow-${{ steps.vars.outputs.arch }}
           path: |
-            UpdateManifest_${{ inputs.version }}_${{ inputs.arch }}.json
+            UpdateManifest_${{ steps.vars.outputs.version }}_${{ steps.vars.outputs.arch }}.json
             update_payload/*
